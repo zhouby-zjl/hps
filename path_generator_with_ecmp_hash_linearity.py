@@ -7,6 +7,17 @@ from collections import defaultdict
 import time
 
 class path_generator_with_ecmp_hash_linearity:
+    # Destination-coordinated subset selection: at each (switch, destination)
+    # the candidate next hops are ordered by a fixed pseudo-random permutation
+    # seeded by (node, dst), and every pair selects a power-of-two-length prefix
+    # of this order. The selected sets of different pairs toward the same
+    # destination are then nested prefixes, so their union -- the installed
+    # per-(switch, dst) ECMP group -- is a power of two by construction.
+    coordinated = True
+    coord_seed = 20240501
+    # instrumentation for the None-rate / |C_s| analysis (R2-7): assign a dict to enable
+    opt_stats = None
+
     class ptree:
         def __init__(self, start_node):
             self.parents = {}
@@ -132,14 +143,15 @@ class path_generator_with_ecmp_hash_linearity:
                 m_paths_to_generate = int(np.min([ctree.conn[start_node], m_paths]))
             else:
                 m_paths_to_generate = ctree.conn[start_node]
-            T_r, N_left_total = self.initially_allocate_paths(ctree, start_node, m_paths_to_generate)
-            T_r = self.reallocate_remaining_paths(ctree, start_node, T_r, N_left_total)
-            paths_to_dst = self.gen_paths(start_node, T_r)
+            T_r, N_left_total = self.initially_allocate_paths(ctree, start_node, m_paths_to_generate, dst_node)
+            T_r = self.reallocate_remaining_paths(ctree, start_node, T_r, N_left_total, dst_node)
+            paths_to_dst = self.gen_paths(start_node, T_r, dst_node)
             paths[dst_node] = paths_to_dst
 
             if trace:
-                rec = [ctree.conn[start_node], ctree.conn_all[start_node],
-                       m_paths_to_generate, m_paths_to_generate - N_left_total, N_left_total]
+                rec = [dst_node, ctree.conn[start_node], ctree.conn_all[start_node],
+                       m_paths_to_generate, m_paths_to_generate - N_left_total, N_left_total,
+                       len(paths_to_dst)]
                 rec_all.append(rec)
 
                 paths_all_to_dst = []
@@ -205,34 +217,44 @@ class path_generator_with_ecmp_hash_linearity:
                 q.append((neighbor, cur_node))
                 visited.add(neighbor)
 
+        # Normalize candidate IDs after computing the permutation-invariant
+        # capacities. BFS insertion order can differ across sources; retaining
+        # it would make the same seeded index permutation select different IDs.
+        for node, next_hops in ctree.downs.items():
+            order = sorted(range(len(next_hops)), key=next_hops.__getitem__)
+            ctree.downs[node] = [next_hops[i] for i in order]
+            ctree.conn_nl[node] = [ctree.conn_nl[node][i] for i in order]
+            if trace:
+                ctree.conn_nl_all[node] = [ctree.conn_nl_all[node][i] for i in order]
+
         return ctree
 
     def construct_reverse_path_tree(self, start_node, graph):
-        q = deque([(start_node, -1)])
+        q = deque([start_node])
         visited = {start_node}
+        distance = {start_node: 0}
         pt = self.ptree(start_node)
 
         while q:
-            current_node, parent_node = q.popleft()
-
-            if parent_node != -1:
-                pt.parents.setdefault(current_node, []).append(parent_node)
-
+            current_node = q.popleft()
             for neighbor in graph.neighbors(current_node):
                 if neighbor not in visited:
                     visited.add(neighbor)
-                    q.append((neighbor, current_node))
-                elif neighbor != parent_node and neighbor not in pt.parents[current_node]:
+                    distance[neighbor] = distance[current_node] + 1
+                    pt.parents.setdefault(neighbor, []).append(current_node)
+                    q.append(neighbor)
+                elif (distance.get(neighbor) == distance[current_node] + 1
+                      and current_node not in pt.parents.get(neighbor, [])):
                     pt.parents.setdefault(neighbor, []).append(current_node)
 
         return pt
 
-    def initially_allocate_paths(self, cinfo, start_node, N):
+    def initially_allocate_paths(self, cinfo, start_node, N, dst_node=None):
         q = deque([(start_node, -1, N)])
         T_r = {}
         N_left_total = 0
 
-        # Allocate paths, and track and remove over-allocations
+        # Allocate paths and pool unallocated demand for residual branching.
         while q:
             cur_node_id, parent_node_id, N_comp = q.popleft()
             if cur_node_id not in cinfo.downs:
@@ -242,7 +264,10 @@ class path_generator_with_ecmp_hash_linearity:
             # generate a subset (C_s) of C_comp, to make the sum of the subset no less than N_comp
             # N_comp - N_left must be powers of 2
             # return the C_s and the indexes of C_s_idx within C_comp, where N_left is equal to N_comp - sum(C_s)
-            C_s, C_s_idx, N_left = self.find_random_subset_gte_power_of_2(C_comp, N_comp)
+            if self.coordinated:
+                C_s, C_s_idx, N_left = self.find_coordinated_subset(C_comp, N_comp, cur_node_id, dst_node)
+            else:
+                C_s, C_s_idx, N_left = self.find_random_subset_gte_power_of_2(C_comp, N_comp)
             if C_s is None:
                 continue
             # Generate the random choices (N_s) within C_s, to make the sum of N_s being N_comp - N_left
@@ -257,21 +282,12 @@ class path_generator_with_ecmp_hash_linearity:
             if N_left == 0:
                 continue
 
-            while parent_node_id != -1:
-                node_ids_nl_cur = T_r[parent_node_id][0]
-                for i, down_id in enumerate(node_ids_nl_cur):
-                    if down_id == cur_node_id:
-                        T_r[parent_node_id][1][i] -= N_left
-                        break
-                cur_node_id = parent_node_id
-                parent_node_id = T_r[parent_node_id][2]
-
             N_left_total += N_left
 
 
         return T_r, N_left_total
 
-    def reallocate_remaining_paths(self, cinfo, start_node, T_r, N_left_total):
+    def reallocate_remaining_paths(self, cinfo, start_node, T_r, N_left_total, dst_node=None):
         q = deque([(start_node, -1)])
         while q and N_left_total > 0:
             cur_node_id, parent_node_id = q.popleft()
@@ -281,24 +297,46 @@ class path_generator_with_ecmp_hash_linearity:
             m = np.min([int(np.log2(N_left_total + n_sel)), int(math.log2(len(node_ids_nl_all)))])
             n_opt = 2**m - n_sel
 
+            n_add = 0
             for i in range(n_opt):
+                created = False
                 diverging_node_id = cur_node_id
                 diverging_par_node_id = parent_node_id
-                diverging_down_node_ids_to_sel = [id for id in cinfo.downs[diverging_node_id] if id not in T_r[diverging_node_id][0]]
                 while diverging_node_id in cinfo.downs:
-                    diverging_down_node_id = random.choice(diverging_down_node_ids_to_sel)
+                    if self.coordinated:
+                        if diverging_node_id == cur_node_id:
+                            # extend the current node's prefix by the next unused member
+                            diverging_down_node_id = self.pick_coordinated(
+                                cinfo.downs[diverging_node_id], T_r[diverging_node_id][0],
+                                diverging_node_id, dst_node)
+                        else:
+                            # merge into the first member of this node's order
+                            diverging_down_node_id = self.pick_coordinated(
+                                cinfo.downs[diverging_node_id], None,
+                                diverging_node_id, dst_node)
+                        if diverging_down_node_id is None:
+                            break
+                    else:
+                        if diverging_node_id == cur_node_id:
+                            cand = [id for id in cinfo.downs[diverging_node_id] if id not in T_r[diverging_node_id][0]]
+                        else:
+                            cand = cinfo.downs[diverging_node_id]
+                        diverging_down_node_id = random.choice(cand)
                     if diverging_node_id in T_r and diverging_down_node_id not in T_r[diverging_node_id][0]: # overlapped with an existing path
                         T_r[diverging_node_id][0].append(diverging_down_node_id)
                         T_r[diverging_node_id][1].append(1)
+                        created = True
                     elif diverging_node_id not in T_r:
                         T_r[diverging_node_id] = [[diverging_down_node_id], [1], diverging_par_node_id]
+                        created = True
                     else:
                         break
                     diverging_par_node_id = diverging_node_id
                     diverging_node_id = diverging_down_node_id
-                    diverging_down_node_ids_to_sel = cinfo.downs[diverging_node_id]
+                if created:
+                    n_add += 1
 
-            N_left_total -= n_opt
+            N_left_total -= n_add
 
             node_ids_nl_sel = T_r[cur_node_id][0]
             for node_id_nl in node_ids_nl_sel:
@@ -308,6 +346,67 @@ class path_generator_with_ecmp_hash_linearity:
             #q.extend((node_id_nl, cur_node_id) for node_id_nl in node_ids_nl_sel)
 
         return T_r
+
+    def coord_order(self, items, node_id, dst_node):
+        # fixed pseudo-random order of the candidate list `items`, seeded by (node, dst)
+        idx = list(range(len(items)))
+        random.Random(f"{self.coord_seed}-{node_id}-{dst_node}").shuffle(idx)
+        return idx
+
+    def find_coordinated_subset(self, C, N, node_id, dst_node):
+        # Select a power-of-two-length prefix of the (node, dst)-seeded order,
+        # so that selections by different pairs toward the same destination are
+        # nested prefixes and their union remains a power of two.
+        st = self.opt_stats
+        if st is not None:
+            st['calls'] += 1
+            if len(C) >= 2:
+                st['calls_choice'] += 1
+        idx = self.coord_order(C, node_id, dst_node)
+        if len(C) > N:
+            N_r = 1 << int(math.log2(N))
+            C_s_idx = idx[:N_r]  # the prefix sum >= N_r holds since each con >= 1
+            if st is not None:
+                st['cs_sizes'].append(N_r)
+                if N_r == 1 and len(C) >= 2:
+                    st['single_cover_choice'] += 1
+            return [C[i] for i in C_s_idx], C_s_idx, N - N_r
+        # |C| <= N: draw the prefix size 2^i pseudo-randomly per (node, dst)
+        # (same distribution as the uncoordinated version), then extend the
+        # prefix until its capacity covers the budget N. If no covering prefix
+        # exists for this order (uneven connectivities, e.g., after failures),
+        # take the largest prefix and return the unallocatable remainder via
+        # N_left: the node is capacity-limited and the remainder is pooled for
+        # reallocation, so the allocation never fails.
+        rng = random.Random(f"{self.coord_seed}-size-{node_id}-{dst_node}")
+        n_sizes = int(math.log2(len(C))) + 1
+        i0 = rng.randrange(n_sizes)
+        for i in range(i0, n_sizes):
+            C_s_idx = idx[:1 << i]
+            if sum(C[j] for j in C_s_idx) >= N:
+                if st is not None:
+                    st['cs_sizes'].append(1 << i)
+                    if (1 << i) == 1:
+                        st['single_cover'] += 1
+                        if len(C) >= 2:
+                            st['single_cover_choice'] += 1
+                return [C[j] for j in C_s_idx], C_s_idx, 0
+        C_s_idx = idx[:1 << (n_sizes - 1)]
+        s = sum(C[j] for j in C_s_idx)
+        if st is not None:
+            st['cs_sizes'].append(1 << (n_sizes - 1))
+        return [C[j] for j in C_s_idx], C_s_idx, N - s
+
+    def pick_coordinated(self, items, used, node_id, dst_node):
+        # if used is None: return the head of the (node, dst)-seeded order;
+        # otherwise: the first member of the order not already in `used`
+        order = self.coord_order(items, node_id, dst_node)
+        if used is None:
+            return items[order[0]] if order else None
+        for i in order:
+            if items[i] not in used:
+                return items[i]
+        return None
 
     def find_random_subset_gte_power_of_2(self, C, N, max_attempts=10000):
         if not self.can_find_valid_subset(C, N):
@@ -383,7 +482,7 @@ class path_generator_with_ecmp_hash_linearity:
                 par_node_id = node_id
                 node_id = down_node_id
 
-    def gen_paths(self, start_node, r):
+    def gen_paths(self, start_node, r, dst_node=None):
         paths_to_dst = []
         q = deque([(start_node, [start_node])])
         while q:
@@ -391,7 +490,11 @@ class path_generator_with_ecmp_hash_linearity:
             for down_node in r[cur_node][0]:
                 path_n = path + [down_node]
                 if down_node not in r:
-                    paths_to_dst.append(path_n)
+                    # emit only walks that terminate at the destination; a walk ending
+                    # at another leaf can arise only when that hop was skipped as
+                    # infeasible during allocation, and such partial walks are dropped
+                    if dst_node is None or down_node == dst_node:
+                        paths_to_dst.append(path_n)
                 else:
                     q.append((down_node, path_n))
         return paths_to_dst
