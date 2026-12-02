@@ -15,6 +15,7 @@ class path_generator_with_ecmp_hash_linearity:
     # per-(switch, dst) ECMP group -- is a power of two by construction.
     coordinated = True
     coord_seed = 20240501
+    full_capacity = False
     # instrumentation for the None-rate / |C_s| analysis (R2-7): assign a dict to enable
     opt_stats = None
 
@@ -363,6 +364,11 @@ class path_generator_with_ecmp_hash_linearity:
             if len(C) >= 2:
                 st['calls_choice'] += 1
         idx = self.coord_order(C, node_id, dst_node)
+        if self.full_capacity:
+            L = 1 << int(math.log2(len(C)))
+            rank = {original_index: position for position, original_index in enumerate(idx)}
+            C_s_idx = sorted(range(len(C)), key=lambda i: (-C[i], rank[i], i))[:L]
+            return [C[i] for i in C_s_idx], C_s_idx, 0
         if len(C) > N:
             N_r = 1 << int(math.log2(N))
             C_s_idx = idx[:N_r]  # the prefix sum >= N_r holds since each con >= 1
