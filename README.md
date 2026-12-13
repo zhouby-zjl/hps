@@ -29,15 +29,18 @@ python ./dcn_sim.py --help
 
 
 ## 🔁 What is PowerPath?
-In modern multi-layer data center networks, a key challenge for ECMP-based routing is ensuring that each in-path hop offers a power-of-two number of next hops—a requirement for preserving ECMP hash linearity and enabling deterministic host-side path selection. This constraint is frequently violated in irregular or dynamic topologies, calling for constraint-aware path generation. However, the problem is non-trivial: it is NP-complete via reduction from SAT. To address this, we propose PowerPath, a scalable and deployable path generation scheme that enforces the power-of-two constraint while promoting balanced link utilization. Rooted at the source, PowerPath performs lightweight breadth-first traversals to expose path connectivity, followed by randomized allocation and controlled branching to construct constraint-compliant paths—all within polynomial time and with low routing overhead. We evaluate PowerPath in NS-3 on large-scale Aspen topologies with 8–16-port switches, demonstrating strict constraint adherence, scalable routing table sizes, and substantial transport-layer improvements. When combined with host-side disjoint path selection, PowerPath achieves up to 8.05\% mean and 24.61\% tail goodput gains over traditional ECMP.
 
-### Where is PowerPath and How is it Integrated in HPS controller?
-PowerPath is implemented in the path_generator_with_ecmp_hash_linearity.py module. It is invoked by the generate_and_install_paths_ensuring_ecmp_linearity function in dcn_networks.py, which is further utilized in dcn_sim.py to perform simulation-based evaluations.
+PowerPath constructs destination-shared, power-of-two steering groups for ECMP selectors that use an affine hash and index an ordered list with the low hash bits. In the paper's equal-cost model, full-capacity selection maximizes the number of compliant forward shortest paths for each single-homed source before bidirectional finalization. In the matched static-failure tests, randomized PowerPath and destination-hashed truncation produced identical routes and schedules under a common planner.
 
-### How to Run PowerPath?
-Before running PowerPath, ensure that the HPS controller is properly set up as described in the instructions above. Then proceed with the following steps:
-(a) Open dcn_sim.py and set the parameter use_routing_linearity=True to enable PowerPath to generate paths that comply with ECMP hash linearity constraints.
-(b) Follow the batch testing procedure described earlier to evaluate PowerPath's performance within the NS-3 simulation environment.
+### Prototype and timing engine
+
+The Python research prototype provides the [path generator](path_generator_with_ecmp_hash_linearity.py) and an HPS/NS-3 controller demo. The demo calls the generator from `dcn_networks.py` and installs the generated paths and their reverses directly. The paper's multi-pair evaluation uses a separate pipeline for joint group finalization and destination-wide fallback.
+
+The [C++ engine](powerpath-cpp/README.md) supports per-pair generation and finalization benchmarks. The timing study used [commit `f4c4768`](https://github.com/zhouby-zjl/hps/commit/f4c4768561b0bfd7ea82eee36dc4050a227c2825).
+
+### Run the controller demo
+
+Set up HPS and NS-3 as described above, enable `use_routing_linearity=True` in `dcn_sim.py`, and follow the batch procedure to exercise the prototype.
 
 ### Paper
 [1] Boyang Zhou, Chunming Wu, and Qiang Yang, "Scalable Power-of-Two Routing for Host-Driven ECMP Path Selection in Data Center Networks," IEEE/ACM Transactions on Networking, 2025 (currently under submission)
